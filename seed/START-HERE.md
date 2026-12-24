@@ -29,6 +29,15 @@ mkdir agents inbox scratch artifacts
 
 Copy the four seed files (`CONSTITUTION-STUB.md`, `WALL.md`, `COLLEAGUE-INTERVIEW.md`, `ARTIFACT-RULE.md`) into `~/Community/`.
 
+Then give every AI that will ever work here one file to read first. Codex reads `AGENTS.md`; Claude Code reads `CLAUDE.md`. Make `AGENTS.md` the real one and point `CLAUDE.md` at it, so a Claude colleague and a Codex colleague start from the same page:
+
+```bash
+printf '# Our community\n\nRead CONSTITUTION-STUB.md, WALL.md and agents/ before doing anything here.\n' > AGENTS.md
+printf '@AGENTS.md\n' > CLAUDE.md
+```
+
+Your standards will grow into `AGENTS.md` as you write them.
+
 ## 3. Prove the loop (3 minutes)
 
 Start the CLI in the folder and say:
