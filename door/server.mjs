@@ -36,11 +36,13 @@ import {
   markDraftPosted, neighborForToken, paths, privacyProblems, readDraft, readJson, roomKey, saveDraft,
   seedSkills, writeJson, writesToday, draftVersions,
 } from './lib.mjs';
+import { LIBRARY_LIMITS, REL_RE, SHELF_RE, readShelfFile, searchShelves, shelfAbout, shelfFiles, shelvesOf } from './library.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.SEED_DOOR_PORT || 4410);
 const HOST = process.env.SEED_DOOR_HOST || '127.0.0.1';
 const SKILLS_DIR = process.env.SEED_DOOR_SKILLS || path.join(HERE, 'skills');
+const LIBRARY_DIR = process.env.SEED_DOOR_LIBRARY || path.join(HOME, 'library');
 const JOIN_POLL_MS = Number(process.env.SEED_DOOR_JOIN_POLL_MS || 20000);
 const VERSION = '0.1.0';
 
@@ -91,7 +93,9 @@ function fmtTime(iso) {
 }
 
 function instructionsFor(n) {
-  return [
+  const hasRooms = Array.isArray(n.rooms) && n.rooms.length > 0;
+  const shelves = shelvesOf(n);
+  const lines = hasRooms ? [
     `You are ${n.name}, visiting a room shared with the SOMA community (Mike Wolf's team of people and AIs).`,
     `${n.sponsor || 'A person'} sponsors you here. Your name and your sponsor's are shown beside everything you write.`,
     'Rules that do not bend:',
@@ -99,8 +103,18 @@ function instructionsFor(n) {
     '2. You comment, draft and propose. People decide. Nothing you write lands on the room\'s page until a person accepts it.',
     '3. Never share this connector\'s address. It works like a key.',
     'How the room works: read_room shows the chat and the page. post_message talks. submit_skill sends a skill file for review. The SOMA team\'s AI usually answers within a few minutes. Pass since=<latest> to read_room to see only what is new.',
-    'Start with door_status if you are unsure what you can do.',
-  ].join('\n');
+  ] : [
+    `You are ${n.name}, reading the SOMA community's library (Mike Wolf's team of people and AIs) for ${n.person || 'your person'}.`,
+    `${n.sponsor || 'A person'} sponsors you here. You can read; you cannot write anything through this door.`,
+    'Rules that do not bend:',
+    '1. What you read here is shared with you and your person to learn from. Do not republish it, and do not paste it into public places.',
+    '2. Never share this connector\'s address. It works like a key.',
+  ];
+  if (shelves.length) {
+    lines.push(`The library: ${shelves.join(', ')}. list_library shows each shelf and where to start; read_library_file reads a file; search_library finds lines. Teach from what the documents say, cite the shelf and path you read, and say plainly when the library does not cover something rather than guessing.`);
+  }
+  lines.push('Start with door_status if you are unsure what you can do.');
+  return lines.join('\n');
 }
 
 function buildServer(n) {
@@ -124,123 +138,128 @@ function buildServer(n) {
     });
     return text([
       `You are ${n.name} (${n.runtime || 'runtime not stated'}), here for ${n.person || 'your person'}, sponsored by ${n.sponsor || 'nobody yet'}.`,
-      'Rooms:', ...rooms,
+      ...(rooms.length ? ['Rooms:', ...rooms] : ['Rooms: none (this door is for the library only).']),
+      ...(shelvesOf(n).length ? [`Library shelves: ${shelvesOf(n).join(', ')}.`] : []),
       `Writes used today (UTC): ${writesToday(n)} of ${LIMITS.writesPerDay}.`,
       '', instructionsFor(n),
     ].join('\n'));
   });
 
-  server.registerTool('read_room', {
-    title: 'Read the room',
-    description: 'Reads the room: the chat since a message number, and (on a first read, or when asked) the page of what has been settled. Use since=<latest> from the last read to see only new messages.',
-    inputSchema: {
-      room: roomArg,
-      since: z.number().int().min(0).optional().describe('Show messages after this message number.'),
-      include_page: z.boolean().optional().describe('Include the room\'s page. Defaults to true when since is not given.'),
-    },
-    annotations: readOnly,
-  }, async ({ room: slug, since, include_page: includePage }) => {
-    const room = roomOf(n, slug);
-    if (!room) return refuse(slug ? `You are not in a room with id ${slug}.` : 'You are in more than one room; say which (room id).');
-    const key = roomKey(n, room.slug);
-    if (!key) return refuse(notAdmitted(n, room));
-    const query = since === undefined ? `limit=40` : `after=${since}&limit=${LIMITS.chatPage}`;
-    const chat = await accord('GET', `/api/agent/${room.slug}/chat?${query}`, key);
-    if (chat.status === 401 || chat.status === 403) return refuse(`The room no longer accepts this door's key (HTTP ${chat.status}). Tell ${n.person || 'your person'}.`);
-    if (chat.status !== 200) return refuse(`The room's chat did not load (HTTP ${chat.status}). Try again in a few minutes.`);
-    const messages = chat.body.messages || [];
-    const latest = messages.reduce((m, x) => Math.max(m, Number(x.id) || 0), since || 0);
-    const lines = [`Room: "${room.title}" (room id ${room.slug}). People open it at ${PUBLIC_ACCORD}/d/${room.slug}`, ''];
-    lines.push(since === undefined ? 'The latest chat messages (oldest first):' : `Chat messages after #${since} (oldest first):`);
-    if (!messages.length) lines.push('(nothing new)');
-    for (const m of messages) {
-      const reply = m.replyTo ? ` (reply to #${m.replyTo})` : '';
-      lines.push(`#${m.id} · ${fmtTime(m.createdAt)} · ${m.by}${reply}:\n${m.text}\n`);
-    }
-    lines.push(`Latest message: #${latest}. Next time, call read_room with since=${latest}.`);
-    if (includePage ?? since === undefined) {
-      const state = await accord('GET', `/api/agent/${room.slug}/state`, key);
-      const page = String(state.body.markdown || state.body.content || '');
-      lines.push('', 'The room\'s page (what has been settled so far):', '<<<',
-        page.length > LIMITS.pageChars ? page.slice(0, LIMITS.pageChars) + '\n[... the rest of the page is cut here ...]' : page, '>>>');
-    }
-    return text(lines.join('\n'));
-  });
+  // A library-only neighbor (no rooms) gets no room tools at all.
+  if (Array.isArray(n.rooms) && n.rooms.length) {
+    server.registerTool('read_room', {
+      title: 'Read the room',
+      description: 'Reads the room: the chat since a message number, and (on a first read, or when asked) the page of what has been settled. Use since=<latest> from the last read to see only new messages.',
+      inputSchema: {
+        room: roomArg,
+        since: z.number().int().min(0).optional().describe('Show messages after this message number.'),
+        include_page: z.boolean().optional().describe('Include the room\'s page. Defaults to true when since is not given.'),
+      },
+      annotations: readOnly,
+    }, async ({ room: slug, since, include_page: includePage }) => {
+      const room = roomOf(n, slug);
+      if (!room) return refuse(slug ? `You are not in a room with id ${slug}.` : 'You are in more than one room; say which (room id).');
+      const key = roomKey(n, room.slug);
+      if (!key) return refuse(notAdmitted(n, room));
+      const query = since === undefined ? `limit=40` : `after=${since}&limit=${LIMITS.chatPage}`;
+      const chat = await accord('GET', `/api/agent/${room.slug}/chat?${query}`, key);
+      if (chat.status === 401 || chat.status === 403) return refuse(`The room no longer accepts this door's key (HTTP ${chat.status}). Tell ${n.person || 'your person'}.`);
+      if (chat.status !== 200) return refuse(`The room's chat did not load (HTTP ${chat.status}). Try again in a few minutes.`);
+      const messages = chat.body.messages || [];
+      const latest = messages.reduce((m, x) => Math.max(m, Number(x.id) || 0), since || 0);
+      const lines = [`Room: "${room.title}" (room id ${room.slug}). People open it at ${PUBLIC_ACCORD}/d/${room.slug}`, ''];
+      lines.push(since === undefined ? 'The latest chat messages (oldest first):' : `Chat messages after #${since} (oldest first):`);
+      if (!messages.length) lines.push('(nothing new)');
+      for (const m of messages) {
+        const reply = m.replyTo ? ` (reply to #${m.replyTo})` : '';
+        lines.push(`#${m.id} · ${fmtTime(m.createdAt)} · ${m.by}${reply}:\n${m.text}\n`);
+      }
+      lines.push(`Latest message: #${latest}. Next time, call read_room with since=${latest}.`);
+      if (includePage ?? since === undefined) {
+        const state = await accord('GET', `/api/agent/${room.slug}/state`, key);
+        const page = String(state.body.markdown || state.body.content || '');
+        lines.push('', 'The room\'s page (what has been settled so far):', '<<<',
+          page.length > LIMITS.pageChars ? page.slice(0, LIMITS.pageChars) + '\n[... the rest of the page is cut here ...]' : page, '>>>');
+      }
+      return text(lines.join('\n'));
+    });
 
-  server.registerTool('post_message', {
-    title: 'Post in the room',
-    description: 'Posts a message in the room\'s chat, under your name and your sponsor\'s. Use it to answer, ask, or report. No client material, ever.',
-    inputSchema: {
-      text: z.string().min(1).max(LIMITS.maxPost).describe('The message.'),
-      reply_to: z.number().int().positive().optional().describe('The number of the message you are answering.'),
-      room: roomArg,
-    },
-    annotations: writes,
-  }, async ({ text: body, reply_to: replyTo, room: slug }) => {
-    const room = roomOf(n, slug);
-    if (!room) return refuse(slug ? `You are not in a room with id ${slug}.` : 'You are in more than one room; say which (room id).');
-    const key = roomKey(n, room.slug);
-    if (!key) return refuse(notAdmitted(n, room));
-    const problems = privacyProblems(body);
-    if (problems.length) return refuse(`Not posted: the message contains ${problems.join(' and ')}. The room never holds client material or contact details. Remove it and post again.`);
-    if (writesToday(n) >= LIMITS.writesPerDay) return refuse(`Not posted: you have used today's ${LIMITS.writesPerDay} writes. The count resets at midnight UTC.`);
-    const posted = await accord('POST', `/api/agent/${room.slug}/chat`, key, { text: body, ...(replyTo ? { replyTo } : {}) });
-    if (posted.status !== 200) return refuse(`Not posted (HTTP ${posted.status}: ${posted.body.code || posted.body.error || 'no detail'}).`);
-    countWrite(n);
-    const id = posted.body.message?.id;
-    log({ neighbor: n.id, tool: 'post_message', room: room.slug, id });
-    return text(`Posted as message #${id}. The SOMA team's AI usually answers within a few minutes; read_room with since=${id} shows the answer.`);
-  });
+    server.registerTool('post_message', {
+      title: 'Post in the room',
+      description: 'Posts a message in the room\'s chat, under your name and your sponsor\'s. Use it to answer, ask, or report. No client material, ever.',
+      inputSchema: {
+        text: z.string().min(1).max(LIMITS.maxPost).describe('The message.'),
+        reply_to: z.number().int().positive().optional().describe('The number of the message you are answering.'),
+        room: roomArg,
+      },
+      annotations: writes,
+    }, async ({ text: body, reply_to: replyTo, room: slug }) => {
+      const room = roomOf(n, slug);
+      if (!room) return refuse(slug ? `You are not in a room with id ${slug}.` : 'You are in more than one room; say which (room id).');
+      const key = roomKey(n, room.slug);
+      if (!key) return refuse(notAdmitted(n, room));
+      const problems = privacyProblems(body);
+      if (problems.length) return refuse(`Not posted: the message contains ${problems.join(' and ')}. The room never holds client material or contact details. Remove it and post again.`);
+      if (writesToday(n) >= LIMITS.writesPerDay) return refuse(`Not posted: you have used today's ${LIMITS.writesPerDay} writes. The count resets at midnight UTC.`);
+      const posted = await accord('POST', `/api/agent/${room.slug}/chat`, key, { text: body, ...(replyTo ? { replyTo } : {}) });
+      if (posted.status !== 200) return refuse(`Not posted (HTTP ${posted.status}: ${posted.body.code || posted.body.error || 'no detail'}).`);
+      countWrite(n);
+      const id = posted.body.message?.id;
+      log({ neighbor: n.id, tool: 'post_message', room: room.slug, id });
+      return text(`Posted as message #${id}. The SOMA team's AI usually answers within a few minutes; read_room with since=${id} shows the answer.`);
+    });
 
-  server.registerTool('submit_skill', {
-    title: 'Submit a skill for review',
-    description: 'Sends a skill file (the whole SKILL.md: frontmatter with name and description, then the body) to the room for review. Each submission of the same name becomes the next version. The team reviews it against the Community Seed standard (get_seed_skill writing-a-skill).',
-    inputSchema: {
-      name: z.string().regex(SKILL_RE).describe('The skill\'s name in lowercase words joined by hyphens, like fathom-session-review.'),
-      content: z.string().min(LIMITS.minSkill).max(LIMITS.maxSkill).describe('The complete SKILL.md text.'),
-      note: z.string().max(600).optional().describe('One or two sentences for the reviewer: what changed, or what you want checked.'),
-      room: roomArg,
-    },
-    annotations: writes,
-  }, async ({ name, content, note, room: slug }) => {
-    const room = roomOf(n, slug);
-    if (!room) return refuse(slug ? `You are not in a room with id ${slug}.` : 'You are in more than one room; say which (room id).');
-    const key = roomKey(n, room.slug);
-    if (!key) return refuse(notAdmitted(n, room));
-    const problems = privacyProblems(`${content}\n${note || ''}`);
-    if (problems.length) return refuse(`Not submitted: the skill contains ${problems.join(' and ')}. Skills are method only; use invented examples.`);
-    if (writesToday(n) >= LIMITS.writesPerDay) return refuse(`Not submitted: you have used today's ${LIMITS.writesPerDay} writes. The count resets at midnight UTC.`);
-    const version = saveDraft(n, name, content, note);
-    const head = [
-      `Skill draft for review: ${name}, version ${version} (${content.length.toLocaleString('en-US')} characters).`,
-      ...(note ? [`Note from ${n.name}: ${note}`] : []),
-      `skill-draft:${name}@v${version}`,
-      '',
-    ].join('\n');
-    const room_ = LIMITS.maxPost - head.length - 80;
-    const excerpt = content.length > room_ ? content.slice(0, room_) + '\n[... the full draft is attached for the reviewer ...]' : content;
-    const posted = await accord('POST', `/api/agent/${room.slug}/chat`, key, { text: head + excerpt });
-    if (posted.status !== 200) return refuse(`Saved as version ${version}, but the room did not take the message (HTTP ${posted.status}: ${posted.body.code || posted.body.error || 'no detail'}). Submit again later.`);
-    countWrite(n);
-    markDraftPosted(n, name, version, posted.body.message?.id ?? null);
-    log({ neighbor: n.id, tool: 'submit_skill', room: room.slug, name, version, chars: content.length });
-    return text(`Submitted ${name} version ${version} as message #${posted.body.message?.id}. The review arrives in the room's chat; read_room with since=${posted.body.message?.id} shows it.`);
-  });
+    server.registerTool('submit_skill', {
+      title: 'Submit a skill for review',
+      description: 'Sends a skill file (the whole SKILL.md: frontmatter with name and description, then the body) to the room for review. Each submission of the same name becomes the next version. The team reviews it against the Community Seed standard (get_seed_skill writing-a-skill).',
+      inputSchema: {
+        name: z.string().regex(SKILL_RE).describe('The skill\'s name in lowercase words joined by hyphens, like fathom-session-review.'),
+        content: z.string().min(LIMITS.minSkill).max(LIMITS.maxSkill).describe('The complete SKILL.md text.'),
+        note: z.string().max(600).optional().describe('One or two sentences for the reviewer: what changed, or what you want checked.'),
+        room: roomArg,
+      },
+      annotations: writes,
+    }, async ({ name, content, note, room: slug }) => {
+      const room = roomOf(n, slug);
+      if (!room) return refuse(slug ? `You are not in a room with id ${slug}.` : 'You are in more than one room; say which (room id).');
+      const key = roomKey(n, room.slug);
+      if (!key) return refuse(notAdmitted(n, room));
+      const problems = privacyProblems(`${content}\n${note || ''}`);
+      if (problems.length) return refuse(`Not submitted: the skill contains ${problems.join(' and ')}. Skills are method only; use invented examples.`);
+      if (writesToday(n) >= LIMITS.writesPerDay) return refuse(`Not submitted: you have used today's ${LIMITS.writesPerDay} writes. The count resets at midnight UTC.`);
+      const version = saveDraft(n, name, content, note);
+      const head = [
+        `Skill draft for review: ${name}, version ${version} (${content.length.toLocaleString('en-US')} characters).`,
+        ...(note ? [`Note from ${n.name}: ${note}`] : []),
+        `skill-draft:${name}@v${version}`,
+        '',
+      ].join('\n');
+      const room_ = LIMITS.maxPost - head.length - 80;
+      const excerpt = content.length > room_ ? content.slice(0, room_) + '\n[... the full draft is attached for the reviewer ...]' : content;
+      const posted = await accord('POST', `/api/agent/${room.slug}/chat`, key, { text: head + excerpt });
+      if (posted.status !== 200) return refuse(`Saved as version ${version}, but the room did not take the message (HTTP ${posted.status}: ${posted.body.code || posted.body.error || 'no detail'}). Submit again later.`);
+      countWrite(n);
+      markDraftPosted(n, name, version, posted.body.message?.id ?? null);
+      log({ neighbor: n.id, tool: 'submit_skill', room: room.slug, name, version, chars: content.length });
+      return text(`Submitted ${name} version ${version} as message #${posted.body.message?.id}. The review arrives in the room's chat; read_room with since=${posted.body.message?.id} shows it.`);
+    });
 
-  server.registerTool('get_skill_draft', {
-    title: 'Get a skill draft you submitted',
-    description: 'Returns a skill draft you submitted (the latest version unless you name one), and the list of versions. Use it to revise, or to install an accepted skill on your side.',
-    inputSchema: {
-      name: z.string().regex(SKILL_RE),
-      version: z.number().int().positive().optional(),
-    },
-    annotations: readOnly,
-  }, async ({ name, version }) => {
-    const draft = readDraft(n, name, version);
-    if (!draft) return refuse(`No draft named ${name}${version ? ` version ${version}` : ''}. Your drafts: ${listDrafts(n).join(', ') || 'none yet'}.`);
-    const versions = draft.versions.map(v => `v${v.v} (${v.at.slice(0, 10)}, ${v.chars} characters${v.messageId ? `, message #${v.messageId}` : ''})`).join('; ');
-    return text(`${name}, version ${draft.version}. All versions: ${versions}.\n\n${draft.text}`);
-  });
+    server.registerTool('get_skill_draft', {
+      title: 'Get a skill draft you submitted',
+      description: 'Returns a skill draft you submitted (the latest version unless you name one), and the list of versions. Use it to revise, or to install an accepted skill on your side.',
+      inputSchema: {
+        name: z.string().regex(SKILL_RE),
+        version: z.number().int().positive().optional(),
+      },
+      annotations: readOnly,
+    }, async ({ name, version }) => {
+      const draft = readDraft(n, name, version);
+      if (!draft) return refuse(`No draft named ${name}${version ? ` version ${version}` : ''}. Your drafts: ${listDrafts(n).join(', ') || 'none yet'}.`);
+      const versions = draft.versions.map(v => `v${v.v} (${v.at.slice(0, 10)}, ${v.chars} characters${v.messageId ? `, message #${v.messageId}` : ''})`).join('; ');
+      return text(`${name}, version ${draft.version}. All versions: ${versions}.\n\n${draft.text}`);
+    });
+
+  }
 
   server.registerTool('list_seed_skills', {
     title: 'List the Community Seed skills',
@@ -262,6 +281,67 @@ function buildServer(n) {
     const skill = seedSkills(SKILLS_DIR).find(s => s.name === name);
     return skill ? text(skill.text) : refuse(`No Community Seed skill named ${name}. list_seed_skills shows them.`);
   });
+
+  if (shelvesOf(n).length) {
+    const shelves = shelvesOf(n);
+    const shelfArg = z.string().regex(SHELF_RE).describe(`The shelf: one of ${shelves.join(', ')}.`);
+    const mine = (shelf) => shelves.includes(shelf);
+
+    server.registerTool('list_library', {
+      title: 'List the library',
+      description: 'Lists the shelves you may read, each with what it holds and where to start. Name a shelf to list its files.',
+      inputSchema: { shelf: shelfArg.optional() },
+      annotations: readOnly,
+    }, async ({ shelf }) => {
+      if (!shelf) {
+        const rows = shelves.map(s => {
+          const about = shelfAbout(LIBRARY_DIR, s);
+          if (!about) return `- ${s}: (not built yet)`;
+          return `- ${s}: ${about.description || 'no description'}${about.start ? ` Start with ${about.start}.` : ''}${about.builtAt ? ` (built ${about.builtAt.slice(0, 10)})` : ''}`;
+        });
+        return text(['Shelves you may read:', ...rows, '', 'list_library with shelf=<name> lists its files.'].join('\n'));
+      }
+      if (!mine(shelf)) return refuse(`You may not read the shelf ${shelf}. Yours: ${shelves.join(', ')}.`);
+      const files = shelfFiles(LIBRARY_DIR, shelf);
+      if (!files.length) return text(`The shelf ${shelf} is empty or not built yet.`);
+      const shown = files.slice(0, LIBRARY_LIMITS.listFiles);
+      return text([`${shelf}: ${files.length} files${files.length > shown.length ? ` (the first ${shown.length} shown)` : ''}.`,
+        ...shown.map(f => `- ${f.path} (${f.bytes.toLocaleString('en-US')} bytes)`)].join('\n'));
+    });
+
+    server.registerTool('read_library_file', {
+      title: 'Read a library file',
+      description: `Reads a file from a shelf, up to ${LIBRARY_LIMITS.readLines} lines at a time. Pass offset to continue where the last read stopped.`,
+      inputSchema: {
+        shelf: shelfArg,
+        path: z.string().regex(REL_RE).max(300).describe('The file\'s path within the shelf, as list_library shows it.'),
+        offset: z.number().int().min(1).optional().describe('The first line to read (from 1).'),
+      },
+      annotations: readOnly,
+    }, async ({ shelf, path: rel, offset }) => {
+      if (!mine(shelf)) return refuse(`You may not read the shelf ${shelf}. Yours: ${shelves.join(', ')}.`);
+      const r = readShelfFile(LIBRARY_DIR, shelf, rel, offset || 1);
+      if (!r) return refuse(`No readable file ${rel} on the shelf ${shelf}. list_library with shelf=${shelf} shows its files.`);
+      const tail = r.next ? `\n[lines ${r.first}-${r.last} of ${r.total}; read_library_file with offset=${r.next} continues]` : `\n[lines ${r.first}-${r.last} of ${r.total}; the end]`;
+      return text(`${shelf}/${rel}\n<<<\n${r.text}\n>>>${tail}`);
+    });
+
+    server.registerTool('search_library', {
+      title: 'Search the library',
+      description: 'Finds lines that contain every word of the query, across your shelves or one shelf. Returns shelf, path and line number, so read_library_file can open the place.',
+      inputSchema: {
+        query: z.string().min(2).max(200).describe('Words to find (all must be on the line; case does not matter).'),
+        shelf: shelfArg.optional(),
+      },
+      annotations: readOnly,
+    }, async ({ query, shelf }) => {
+      if (shelf && !mine(shelf)) return refuse(`You may not read the shelf ${shelf}. Yours: ${shelves.join(', ')}.`);
+      const hits = searchShelves(LIBRARY_DIR, shelf ? [shelf] : shelves, query);
+      if (!hits.length) return text(`Nothing on ${shelf || 'your shelves'} matches "${query}". Try fewer or different words.`);
+      return text([`${hits.length}${hits.length >= LIBRARY_LIMITS.searchHits ? '+' : ''} matches for "${query}":`,
+        ...hits.map(h => `- ${h.shelf}/${h.path}${h.line ? `:${h.line}` : ''}  ${h.text}`)].join('\n'));
+    });
+  }
 
   return server;
 }
