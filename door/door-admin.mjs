@@ -7,6 +7,8 @@
 //   door-admin.mjs rotate --id eric --url-file FILE        (the old URL stops working at once)
 //   door-admin.mjs disable --id eric | enable --id eric
 //   door-admin.mjs set-rooms --id eric --room abcd1234="Title"   (replaces the room list; one room = no room id needed)
+//   door-admin.mjs set-shelves --id guest --shelf community-seed --shelf vision   (replaces the library shelves; none = no library)
+//   (add takes --shelf too; a neighbor with shelves and no --room is a library-only reader)
 //   door-admin.mjs request-join --id eric --room 9b72a5rp --credential asks-eric-soma-room.json
 //       (files the room's join request with the room's owner credential from ~/proof-data, which the
 //        door itself never holds; prints the code a person admits in the room)
@@ -22,6 +24,7 @@ import {
   HOME, NEIGHBOR_RE, SLUG_RE, accord, doorUrl, ensureHome, hashToken, joinFile, keyFile, loadNeighbors,
   newToken, paths, readJson, writeJson,
 } from './lib.mjs';
+import { SHELF_RE } from './library.mjs';
 
 const PROOF_DATA = process.env.SEED_DOOR_PROOF_DATA || path.join(os.homedir(), 'proof-data');
 const CRED_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.json$/;
@@ -33,7 +36,7 @@ function args(argv) {
     if (!a.startsWith('--')) { out._.push(a); continue; }
     const key = a.slice(2);
     const value = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true;
-    if (key === 'room' && out.room !== undefined) out.room = [].concat(out.room, value);
+    if ((key === 'room' || key === 'shelf') && out[key] !== undefined) out[key] = [].concat(out[key], value);
     else out[key] = value;
   }
   return out;
@@ -64,7 +67,7 @@ async function main() {
   const cmd = a._[0];
   const neighbors = loadNeighbors();
   if (!cmd || a.help) {
-    process.stdout.write(fs.readFileSync(new URL(import.meta.url), 'utf8').split('\n').filter(l => l.startsWith('//')).slice(0, 16).join('\n') + '\n');
+    process.stdout.write(fs.readFileSync(new URL(import.meta.url), 'utf8').split('\n').filter(l => l.startsWith('//')).slice(0, 18).join('\n') + '\n');
     return;
   }
   if (cmd === 'add') {
@@ -76,16 +79,18 @@ async function main() {
       if (!SLUG_RE.test(slug)) die(`bad room ${r}: use --room <slug>="<title>"`);
       return { slug, title: title.join('=') || slug };
     });
-    if (!rooms.length) die('at least one --room is required');
+    const shelves = [].concat(a.shelf || []).map(String);
+    for (const sh of shelves) if (!SHELF_RE.test(sh)) die(`bad shelf ${sh}: lowercase letters, digits and hyphens`);
+    if (!rooms.length && !shelves.length) die('at least one --room or --shelf is required');
     const token = newToken();
     neighbors.push({
       id: a.id, name: a.name.trim(), runtime: typeof a.runtime === 'string' ? a.runtime : null,
       person: typeof a.person === 'string' ? a.person : null, sponsor: typeof a.sponsor === 'string' ? a.sponsor : null,
-      rooms, tokenHash: hashToken(token), createdAt: new Date().toISOString(), disabled: false,
+      rooms, shelves, tokenHash: hashToken(token), createdAt: new Date().toISOString(), disabled: false,
     });
     writeUrl(a['url-file'], token);
     save(neighbors);
-    console.log(`added ${a.id} (${a.name}); rooms: ${rooms.map(r => r.slug).join(', ')}; the door URL is in ${a['url-file']}`);
+    console.log(`added ${a.id} (${a.name}); rooms: ${rooms.map(r => r.slug).join(', ') || 'none'}; shelves: ${shelves.join(', ') || 'none'}; the door URL is in ${a['url-file']}`);
     return;
   }
   if (cmd === 'rotate') {
@@ -112,6 +117,16 @@ async function main() {
     n.rooms = rooms;
     save(neighbors);
     console.log(`${n.id} rooms: ${before.join(', ') || 'none'} -> ${rooms.map(r => r.slug).join(', ')}`);
+    return;
+  }
+  if (cmd === 'set-shelves') {
+    const n = find(neighbors, a.id);
+    const shelves = [].concat(a.shelf || []).map(String);
+    for (const sh of shelves) if (!SHELF_RE.test(sh)) die(`bad shelf ${sh}: lowercase letters, digits and hyphens`);
+    const before = n.shelves || [];
+    n.shelves = shelves;
+    save(neighbors);
+    console.log(`${n.id} shelves: ${before.join(', ') || 'none'} -> ${shelves.join(', ') || 'none'}`);
     return;
   }
   if (cmd === 'disable' || cmd === 'enable') {
@@ -172,7 +187,7 @@ async function main() {
   if (cmd === 'status') {
     const status = readJson(paths().status, {});
     const view = neighbors.map(n => ({
-      id: n.id, name: n.name, person: n.person, sponsor: n.sponsor, runtime: n.runtime, disabled: !!n.disabled,
+      id: n.id, name: n.name, person: n.person, sponsor: n.sponsor, runtime: n.runtime, disabled: !!n.disabled, shelves: n.shelves || [],
       rooms: (n.rooms || []).map(r => ({ slug: r.slug, title: r.title, key: fs.existsSync(keyFile(n, r.slug)),
         join: (({ status: s, code, expiresAt } = {}) => ({ status: s, code, expiresAt }))(readJson(joinFile(n, r.slug), {}) || {}),
         state: status[`${n.id}/${r.slug}`] || null })),

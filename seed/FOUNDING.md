@@ -22,6 +22,8 @@ mkdir -p agents inbox scratch artifacts
 Fetch the four seed files into the folder root if they aren't already here:
 `CONSTITUTION-STUB.md`, `WALL.md`, `COLLEAGUE-INTERVIEW.md`, `ARTIFACT-RULE.md` — from `https://community-seed.netlify.app/seed/`.
 
+If there is no `AGENTS.md` yet, write one: a few lines naming the community (once it has a name) and telling any AI to read `CONSTITUTION-STUB.md`, `WALL.md` and `agents/` first. Write `CLAUDE.md` containing just `@AGENTS.md`. Codex reads the first and Claude Code the second, so whichever AI they hire next, Claude or ChatGPT's, it starts from the same instructions. When they ratify a standard in step 2, add it to `AGENTS.md` too.
+
 The folder is the continuity. AIs come and go between sessions; the place persists.
 
 ## 2 — Found (their words, not the seed's)
